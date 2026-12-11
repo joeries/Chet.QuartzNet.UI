@@ -1062,9 +1062,13 @@ public class EFCoreJobStorage : IJobStorage
                         : l.CreateTime < cutoff
                 );
 
-            var deleted = await query.ExecuteDeleteAsync(cancellationToken);
+            var expiredLogs = await query.ToListAsync(cancellationToken);
+            var deleted = expiredLogs.Count;
             if (deleted > 0)
             {
+                // MySql.EntityFrameworkCore 的 ExecuteDelete 会生成部分 MySQL 版本不支持的表别名语法。
+                _dbContext.QuartzJobLogs.RemoveRange(expiredLogs);
+                await _dbContext.SaveChangesAsync(cancellationToken);
                 _logger.LogInfo("清理过期日志", "共计: {Count} 条", deleted);
             }
 
