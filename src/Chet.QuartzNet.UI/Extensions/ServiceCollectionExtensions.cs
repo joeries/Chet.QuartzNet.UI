@@ -263,7 +263,7 @@ public static class ServiceCollectionExtensions
         });
 
         // 注册推送通知服务
-        services.TryAddScoped<INotificationService, PushPlusNotificationService>();
+        // services.TryAddScoped<INotificationService, PushPlusNotificationService>();
 
         services.AddQuartz(q =>
         {
