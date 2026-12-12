@@ -647,17 +647,19 @@ public class EFCoreJobStorage : IJobStorage
         {
             var cutoffDate = DateTime.Now.AddDays(-daysToKeep);
 
-            var expiredLogs = await _dbContext
-                .QuartzJobLogs.Where(l => l.CreateTime < cutoffDate)
-                .ToListAsync(cancellationToken);
+            var table = QuoteIdentifier("quartz_job_logs");
+            var createTime = QuoteIdentifier("CreateTime");
+            var sql = $"DELETE FROM {table} WHERE {createTime} < {{0}}";
 
-            var expiredCount = expiredLogs.Count;
+            // 直接在数据库执行 DELETE，不将待删记录加载到内存
+            var expiredCount = await _dbContext.Database.ExecuteSqlRawAsync(
+                sql,
+                cancellationToken,
+                cutoffDate
+            );
 
             if (expiredCount > 0)
             {
-                _dbContext.QuartzJobLogs.RemoveRange(expiredLogs);
-                await _dbContext.SaveChangesAsync(cancellationToken);
-
                 _logger.LogInfo("清理过期日志", "共计: {Count} 条", expiredCount);
             }
 
@@ -694,17 +696,29 @@ public class EFCoreJobStorage : IJobStorage
                 return 0;
             }
 
-            var overflowCount = totalCount - maxCount;
-            var expiredLogs = await _dbContext
-                .QuartzJobLogs.OrderBy(l => l.CreateTime)
-                .Take(overflowCount)
-                .ToListAsync(cancellationToken);
+            var table = QuoteIdentifier("quartz_job_logs");
+            var logId = QuoteIdentifier("LogId");
+            var createTime = QuoteIdentifier("CreateTime");
 
-            _dbContext.QuartzJobLogs.RemoveRange(expiredLogs);
-            await _dbContext.SaveChangesAsync(cancellationToken);
+            // 取最新 maxCount 条的 LogId，删除其余。
+            // 内层查询再包裹一层派生表，兼容 MySQL「不能在 DELETE 的子查询中直接引用目标表」的限制。
+            var innerSelect = IsSqlServerProvider()
+                ? $"SELECT TOP({{0}}) {logId} FROM {table} ORDER BY {createTime} DESC"
+                : $"SELECT {logId} FROM {table} ORDER BY {createTime} DESC LIMIT {{0}}";
+            var sql = $"DELETE FROM {table} WHERE {logId} NOT IN (SELECT {logId} FROM ({innerSelect}) AS t)";
 
-            _logger.LogInfo("清理超出保留条数的日志", "共计: {Count} 条", expiredLogs.Count);
-            return expiredLogs.Count;
+            var deleted = await _dbContext.Database.ExecuteSqlRawAsync(
+                sql,
+                cancellationToken,
+                maxCount
+            );
+
+            if (deleted > 0)
+            {
+                _logger.LogInfo("清理超出保留条数的日志", "共计: {Count} 条", deleted);
+            }
+
+            return deleted;
         }
         catch (Exception ex)
         {
@@ -1042,33 +1056,34 @@ public class EFCoreJobStorage : IJobStorage
                 ? now.AddDays(-interruptedDaysToKeep)
                 : cutoff;
 
-            var query = _dbContext
-                .QuartzJobLogs.Where(l =>
-                    !(
-                        l.Status == LogStatus.Interrupted
-                        && (
-                            l.CompensationStatus == CompensationStatus.None
-                            || l.CompensationStatus == CompensationStatus.Pending
-                        )
-                    )
-                )
-                .Where(l =>
-                    (
-                        l.Status == LogStatus.Interrupted
-                        || l.CompensationLogId.HasValue
-                        || l.RecoverySourceLogId.HasValue
-                    )
-                        ? l.CreateTime < interruptedCutoff
-                        : l.CreateTime < cutoff
-                );
+            var table = QuoteIdentifier("quartz_job_logs");
+            var status = QuoteIdentifier("Status");
+            var compensationStatus = QuoteIdentifier("CompensationStatus");
+            var compensationLogId = QuoteIdentifier("CompensationLogId");
+            var recoverySourceLogId = QuoteIdentifier("RecoverySourceLogId");
+            var createTime = QuoteIdentifier("CreateTime");
 
-            var expiredLogs = await query.ToListAsync(cancellationToken);
-            var deleted = expiredLogs.Count;
+            // 直接执行 DELETE，不加载待删记录到内存；且不使用表别名，兼容旧版本 MySQL
+            var sql = $@"
+DELETE FROM {table}
+WHERE NOT ({status} = {{0}} AND {compensationStatus} IN ({{1}}, {{2}}))
+  AND (
+        (({status} = {{0}} OR {compensationLogId} IS NOT NULL OR {recoverySourceLogId} IS NOT NULL) AND {createTime} < {{3}})
+     OR (NOT ({status} = {{0}} OR {compensationLogId} IS NOT NULL OR {recoverySourceLogId} IS NOT NULL) AND {createTime} < {{4}})
+  )";
+
+            var deleted = await _dbContext.Database.ExecuteSqlRawAsync(
+                sql,
+                cancellationToken,
+                (int)LogStatus.Interrupted,
+                (int)CompensationStatus.None,
+                (int)CompensationStatus.Pending,
+                interruptedCutoff,
+                cutoff
+            );
+
             if (deleted > 0)
             {
-                // MySql.EntityFrameworkCore 的 ExecuteDelete 会生成部分 MySQL 版本不支持的表别名语法。
-                _dbContext.QuartzJobLogs.RemoveRange(expiredLogs);
-                await _dbContext.SaveChangesAsync(cancellationToken);
                 _logger.LogInfo("清理过期日志", "共计: {Count} 条", deleted);
             }
 
@@ -2056,6 +2071,35 @@ public class EFCoreJobStorage : IJobStorage
             _logger.LogFailure("批量添加通知", ex);
             return 0;
         }
+    }
+
+    #endregion
+
+    #region SQL 执行辅助
+
+    /// <summary>
+    /// 当前是否为 SQL Server 提供程序
+    /// </summary>
+    private bool IsSqlServerProvider() =>
+        _dbContext.Database.ProviderName?.Contains("SqlServer", StringComparison.OrdinalIgnoreCase) == true;
+
+    /// <summary>
+    /// 按当前数据库提供程序对标识符（表名/列名）添加引用符，
+    /// 避免关键字冲突以及 PostgreSQL 未加引号时标识符被折叠为小写导致列名不匹配。
+    /// </summary>
+    private string QuoteIdentifier(string identifier)
+    {
+        var provider = _dbContext.Database.ProviderName;
+        if (provider?.Contains("SqlServer", StringComparison.OrdinalIgnoreCase) == true)
+        {
+            return $"[{identifier}]";
+        }
+        if (provider?.Contains("MySql", StringComparison.OrdinalIgnoreCase) == true)
+        {
+            return $"`{identifier}`";
+        }
+        // PostgreSQL (Npgsql) / SQLite 等使用双引号
+        return $"\"{identifier}\"";
     }
 
     #endregion
